@@ -1,6 +1,7 @@
 """Seashell API handler."""
 
 
+import codecs
 import os
 import sys
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib'))
@@ -55,15 +56,18 @@ class SeashellAPIHandler(APIHandler):
 
 
             self.messages = []
+            self.messages_lock = threading.Lock()
             
             self.DEBUG = False
             
             self.running = True
+            self.shell = None
             
             
             APIHandler.__init__(self, manifest['id'])
             self.manager_proxy.add_api_handler(self)
             
+
             
             
             
@@ -74,7 +78,6 @@ class SeashellAPIHandler(APIHandler):
         except Exception as e:
             print("Failed to init UX extension API handler: " + str(e))
         
-        self.shell = None
 
         
         
@@ -106,12 +109,11 @@ class SeashellAPIHandler(APIHandler):
                         latest_messages = []
                         try:
                             if 'command' in request.body:
-                                self.run(str(request.body['command']))
+                                # run() returns False when the command could not be written
+                                # to the shell (e.g. the shell process has died)
+                                state = self.run(str(request.body['command']))
                             
-                                latest_messages = self.messages
-                                self.messages = []
-                            
-                                state = True
+                                latest_messages = self.get_messages()
                             
                             return APIResponse(
                               status=200,
@@ -128,8 +130,7 @@ class SeashellAPIHandler(APIHandler):
                             )
                             
                     elif request.path == '/poll':
-                        latest_messages = self.messages.copy()
-                        self.messages = []
+                        latest_messages = self.get_messages()
                         return APIResponse(
                           status=200,
                           content_type='application/json',
@@ -174,6 +175,20 @@ class SeashellAPIHandler(APIHandler):
         
         
         
+    # Returns the messages that have not been sent to the frontend yet
+    def get_messages(self):
+        with self.messages_lock:
+            latest_messages = self.messages
+            self.messages = []
+        return latest_messages
+
+
+    def add_message(self, message):
+        with self.messages_lock:
+            self.messages.append(message)
+
+
+
     def run(self, command=None):
         
         
@@ -194,7 +209,7 @@ class SeashellAPIHandler(APIHandler):
             
             if command == None:
                 print("run: error, no (valid) command provided")
-                return
+                return False
             
             if self.DEBUG:
                 print("run: command: " + str(command))
@@ -202,34 +217,42 @@ class SeashellAPIHandler(APIHandler):
             #if self.shell == None:
             #    self.shell = subprocess.Popen(['/bin/bash'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             
+            # If the shell process has exited (e.g. the user typed "exit"), discard the
+            # dead shell so the next command starts a fresh one instead of failing silently
+            if self.shell != None and self.shell.poll() != None:
+                if self.DEBUG:
+                    print("run: previous shell process has exited, discarding it")
+                self.shell = None
+
             if self.shell == None:
                 self.shell = subprocess.Popen(["bash"], stderr=subprocess.PIPE, shell=False, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                shell = self.shell
 
-                def read_stdout():
-                    while self.running:
-                        msg = self.shell.stdout.readline()
-                        #print("stdout: ", msg.decode())
-                        self.messages.append({'type':'stdout','content':msg.decode()})
-                        #print("messages length after: " + str(len(self.messages)))
-                        time.sleep(0.0001)
+                def read_output(pipe, message_type):
+                    # A read can end halfway through a multi-byte character, so an incremental decoder is
+                    # needed. Output that is not text at all must not stop the reader either.
+                    decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+                    try:
+                        while self.running:
+                            msg = pipe.read1(4096)
+                            text = decoder.decode(msg, final=not msg)
+                            if text:
+                                self.add_message({'type':message_type,'content':text})
+                            if not msg:
+                                # EOF: the shell process has exited. Stop reading instead of
+                                # looping over empty reads forever.
+                                break
+                            time.sleep(0.0001)
+                    except Exception as ex:
+                        print("Error reading " + str(message_type) + " of shell: " + str(ex))
                     if self.DEBUG:
-                        print("read_stdout closed")
+                        print("reading " + str(message_type) + " stopped")
 
-                def read_stderr():
-                    while self.running:
-                        msg = self.shell.stderr.readline()
-                        #print("stderr: ", msg.decode())
-                        self.messages.append({'type':'stderr','content':msg.decode()})
-                        #print("messages length after: " + str(len(self.messages)))
-                        time.sleep(0.0001)
-                    if self.DEBUG:
-                        print("read_stderr closed")
-
-                self.stdout_thread = threading.Thread(target=read_stdout)
+                self.stdout_thread = threading.Thread(target=read_output, args=(shell.stdout, 'stdout'))
                 self.stdout_thread.daemon = True
                 self.stdout_thread.start()
                 
-                self.stderr_thread = threading.Thread(target=read_stderr)
+                self.stderr_thread = threading.Thread(target=read_output, args=(shell.stderr, 'stderr'))
                 self.stderr_thread.daemon = True
                 self.stderr_thread.start()
 
@@ -245,6 +268,7 @@ class SeashellAPIHandler(APIHandler):
             
             self.shell.stdin.write((str(command) + '\n').encode())
             self.shell.stdin.flush()
+            return True
                 
             #os.system(command)
             #stdout = proc.communicate('ls -lash')
@@ -254,13 +278,20 @@ class SeashellAPIHandler(APIHandler):
             #return run_result.replace('\n', '<br />')
         except Exception as ex:
             print("caught error in run: " + str(ex))
+            if self.shell is not None:
+                try:
+                    self.shell.kill()
+                except Exception:
+                    pass
+                self.shell = None
+            return False
 
 
     def restart(self):
         if self.DEBUG:
             print("Restarting gateway")
         try:
-            self.messages.append({'timestamp':time.time(),'type':'meta','content':'-- RESTARTING CANDLE CONTROLLER --'})
+            self.add_message({'timestamp':time.time(),'type':'meta','content':'-- RESTARTING CANDLE CONTROLLER --'})
             
             os.system('sudo systemctl restart webthings-gateway.service &') 
         except Exception as e:
@@ -272,6 +303,12 @@ class SeashellAPIHandler(APIHandler):
         if self.DEBUG:
             print("Shutting down Seashell adapter")
         self.running = False
+        if self.shell is not None:
+            try:
+                self.shell.terminate()
+            except Exception:
+                pass
+            self.shell = None
         return True
 
 

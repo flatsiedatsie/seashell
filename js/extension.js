@@ -7,9 +7,9 @@
 	  this.recent_commands = [];
 	  this.received_messages = [];
 	  
-	  this.debug = true;
+	  this.debug = false;
 	  
-	  this.candle_ascii = `
+	  this.candle_ascii = String.raw`
 
 
              .
@@ -41,7 +41,15 @@
 	  
 	  let stored_commands = localStorage.getItem("extension_seashell_recent_commands");
 	  if(typeof stored_commands == 'string'){
-		  this.recent_commands = JSON.parse(stored_commands)
+		  try{
+		  	  const parsed_commands = JSON.parse(stored_commands);
+		  	  if(Array.isArray(parsed_commands)){
+		  		  this.recent_commands = parsed_commands.filter((command) => typeof command == 'string');
+		  	  }
+		    }
+		    catch(err){
+		  	  console.error("seashell: could not load recent commands: ", err);
+		    }
 	  }
 	  
       this.content = '';
@@ -63,6 +71,9 @@
 			return;
         }
 		
+        // Show can be called multiple times, so make sure there is only ever one interval
+        this.stop_polling();
+
         this.view.innerHTML = this.content;
 
 		const history_button_el = this.view.querySelector('#extension-seashell-history-button');
@@ -83,13 +94,15 @@
 		
 		if(title_el){
 			title_el.addEventListener('click', () => {
-				this.view.querySelector('#extension-seashell-messages-container').innerHTML = this.candle_ascii;
+				this.view.querySelector('#extension-seashell-messages-container').textContent = this.candle_ascii;
         	});
 		}
 		
 	  
 		history_button_el.addEventListener('click', () => {
-			console.log("seashell: clicked on history button");
+			if(this.debug){
+				console.log("seashell: clicked on history button");
+			}
 			if(recent_commands_el.classList.contains('extension-seashell-hidden')){
 				recent_commands_el.classList.remove('extension-seashell-hidden');
 			}
@@ -98,15 +111,6 @@
 			}
         });
 
-	  	history_button_el.addEventListener('click', () => {
-			console.log("seashell: clicked on history button");
-			if(recent_commands_el.classList.contains('extension-seashell-hidden')){
-				recent_commands_el.classList.remove('extension-seashell-hidden');
-			}
-			else{
-				recent_commands_el.classList.add('extension-seashell-hidden');
-			}
-        });
 	  
 	  	pipe_button_el.addEventListener('click', () => {
 			command_el.value = command_el.value + ' | ';
@@ -124,19 +128,22 @@
 			}
 		});
 		
-		command_el.addEventListener('keypress', (e) => {
+		command_el.addEventListener('keydown', (e) => {
 			if (e.key === 'ArrowUp') {
 				
+				e.preventDefault();
 				if(this.recent_commands.length){
 					this.recent_commands_index++;
-					if(this.recent_commands_index >= this.recent_commands.length){
+					if(this.recent_commands_index > this.recent_commands.length){
 						this.recent_commands_index = 0;
 						command_el.value = ''
 					}
 					else{
 						command_el.value = this.recent_commands[ this.recent_commands.length - this.recent_commands_index ];
 					}
-					console.log("this.recent_commands_index: ", this.recent_commands_index);
+					if(this.debug){
+						console.log("this.recent_commands_index: ", this.recent_commands_index);
+					}
 				}
 				
 			}
@@ -146,11 +153,14 @@
 					this.recent_commands_index--;
 					if(this.recent_commands_index <= 0){
 						this.recent_commands_index = 0;
+						command_el.value = '';
 					}
 					else{
 						command_el.value = this.recent_commands[ this.recent_commands.length - this.recent_commands_index ];
 					}
-					console.log("this.recent_commands_index: ", this.recent_commands_index);
+					if(this.debug){
+						console.log("this.recent_commands_index: ", this.recent_commands_index);
+					}
 				}
 				
 			}
@@ -178,22 +188,18 @@
 	  
 		let content_el = this.view.querySelector('#extension-seashell-content-container');
 		if(content_el){
-			let timers_counter = 0;
-			content_el.poll_interval = setInterval(() => {
+			this.poll_interval = setInterval(() => {
 			
 				if(location.pathname == "/extensions/seashell"){
-					timers_counter++;
-					if(timers_counter > 60){
-						timers_counter = 0;
-						if(this.waiting_for_poll_response){
-							//this.waiting_for_poll_response = false;
-						}
-					}
 					if(this.waiting_for_poll_response == 0){
 						this.do_poll();
 					}
 					else{
 						this.waiting_for_poll_response++;
+						if(this.waiting_for_poll_response > 60){
+							// The response never came. Try again.
+							this.waiting_for_poll_response = 0;
+						}
 						if(this.debug){
 							console.log("seashell debug: waiting_for_poll_response: ", this.waiting_for_poll_response);
 						}
@@ -205,11 +211,8 @@
 					if(this.debug){
 						console.log("seashell debug: user navigated away from Seashell addon. Stopping Seashell interval");
 					}
-					if(content_el.poll_interval){
-						clearInterval(content_el.poll_interval);
-						this.view.innerHTML = '';
-						return
-					}
+					this.stop_polling();
+					this.view.innerHTML = '';
 				}
 				
 				
@@ -223,43 +226,41 @@
     }
 	
 	
-	hide(){
-		try{
-			setTimeout(() => {
-				if(document.getElementById('extension-seashell-menu-item').classList.contains('selected') == false){
-
-					let content_el = this.view.querySelector('#extension-seashell-content-container');
-					if(content_el && content_el.poll_interval){
-						clearInterval(content_el.poll_interval);
-					}
-			
-					if( !location.pathname == "/extensions/seashell" ){
-						if(this.debug){
-							console.log("seashell debug: user navigated away from Seashell addon. Stopping Seashell interval");
-						}
-						if(content_el.poll_interval){
-							clearInterval(content_el.poll_interval);
-						}
-
-						this.view.innerHTML = "";
-					}
-				}
-			},5000);
+	stop_polling(){
+		if(this.poll_interval){
+			clearInterval(this.poll_interval);
+			this.poll_interval = null;
 		}
-        catch(err){
-            console.error("seashell addon: caught error in hide: ", err);
-        }
+	}
+
+
+	hide(){
+		setTimeout(() => {
+			try{
+				// The user may have already returned to this page
+				if( !location.pathname.endsWith("/extensions/seashell") ){
+					if(this.debug){
+						console.log("seashell debug: user navigated away from Seashell addon. Stopping Seashell interval");
+					}
+					this.stop_polling();
+					this.view.innerHTML = "";
+				}
+			}
+			catch(err){
+				console.error("seashell addon: caught error in hide: ", err);
+			}
+		},5000);
 	}
 	
 	
 	run_command(command){
+		const message_container_el = this.view.querySelector('#extension-seashell-messages-container');
 		if( typeof command == 'string' && command.trim() != ''){ // Make sure the user inputted something. Python will also sanitize.
 	    	
 			if(this.debug){
 				console.log("in run_command.  command: ", command);
 			}
 			
-			const message_container_el = this.view.querySelector('#extension-seashell-messages-container');
 			if(!message_container_el){
 				console.error("seashell: message container element is missing");
 				return
@@ -286,13 +287,20 @@
 				if(this.debug){
 					console.log("seashell debug: run command response body: ", body);
 				}
+				if(typeof body.messages != 'undefined'){
+					this.generate_messages(body.messages);
+				}
+					if(body.state === false){
+						this.generate_messages([{'type':'stderr','content':'The command could not be run. ' + (typeof body.message == 'string' ? body.message : 'Please try again.')}]);
+					}
 		    }).catch((err) => {
 				console.error("seashell: caught error calling run_command.  command,err: ",command, err);
+					this.generate_messages([{'type':'stderr','content':'The command could not be sent to the controller.'}]);
 		    });
 		}
 		else{
 			if(this.debug){
-				console.error("seashell debug: run_command: invalid command provided: ", typeof comamnd, command);
+				console.error("seashell debug: run_command: invalid command provided: ", typeof command, command);
 			}
 		}
 		
